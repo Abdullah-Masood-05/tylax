@@ -11,12 +11,7 @@ pub fn skip_spaces<I>(iter: &mut std::iter::Peekable<I>)
 where
     I: Iterator<Item = TexToken>,
 {
-    while matches!(
-        iter.peek(),
-        Some(TexToken::Space) | Some(TexToken::Comment(_))
-    ) {
-        iter.next();
-    }
+    PeekTokens::skip_spaces(iter);
 }
 
 /// Read a control sequence name from the iterator
@@ -143,18 +138,50 @@ pub fn read_argument<I>(iter: &mut std::iter::Peekable<I>) -> TokenList
 where
     I: Iterator<Item = TexToken>,
 {
-    skip_spaces(iter);
+    PeekTokens::read_argument(iter)
+}
 
-    match iter.peek() {
-        Some(TexToken::BeginGroup) => {
-            iter.next();
-            read_balanced_group(iter)
+/// A token iterator that can look at its next token without consuming it.
+///
+/// The engine reads from several such iterators; the public functions above
+/// take a `Peekable` and delegate to these methods.
+pub(crate) trait PeekTokens: Iterator<Item = TexToken> {
+    fn peek(&mut self) -> Option<&TexToken>;
+
+    /// Skip space and comment tokens
+    fn skip_spaces(&mut self) {
+        while matches!(
+            self.peek(),
+            Some(TexToken::Space) | Some(TexToken::Comment(_))
+        ) {
+            self.next();
         }
-        Some(_) => {
-            // SAFETY: peek() returned Some, so next() is guaranteed to return Some
-            let token = iter.next().expect("peek succeeded");
-            TokenList::from_vec(vec![token])
+    }
+
+    /// Read a single macro argument (braced group or single token)
+    fn read_argument(&mut self) -> TokenList
+    where
+        Self: Sized,
+    {
+        self.skip_spaces();
+
+        match self.peek() {
+            Some(TexToken::BeginGroup) => {
+                self.next();
+                read_balanced_group(self)
+            }
+            Some(_) => {
+                // SAFETY: peek() returned Some, so next() is guaranteed to return Some
+                let token = self.next().expect("peek succeeded");
+                TokenList::from_vec(vec![token])
+            }
+            None => TokenList::new(),
         }
-        None => TokenList::new(),
+    }
+}
+
+impl<I: Iterator<Item = TexToken>> PeekTokens for std::iter::Peekable<I> {
+    fn peek(&mut self) -> Option<&TexToken> {
+        std::iter::Peekable::peek(self)
     }
 }

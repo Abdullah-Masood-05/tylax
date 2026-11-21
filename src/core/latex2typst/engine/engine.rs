@@ -3,9 +3,11 @@
 //! This is the core expansion logic that processes a token stream,
 //! recognizes macro invocations, and expands them recursively.
 
+use super::numbers::is_expandable_count_command;
 use super::primitives::{self, DefinitionKind, MacroSignature, PatternPart};
+use super::registers::Registers;
 use super::token::{TexToken, TokenList};
-use super::utils;
+use super::utils::{self, PeekTokens};
 use super::ArgumentErrorType;
 use super::EngineWarning;
 use std::collections::HashMap;
@@ -86,6 +88,8 @@ pub struct MacroDb {
     // Stack of scopes. The last element is the current (innermost) scope.
     // The first element is the global scope.
     scopes: Vec<HashMap<String, MacroDef>>,
+    // Integer registers and counters; register scopes mirror `scopes`.
+    registers: Registers,
 }
 
 impl Default for MacroDb {
@@ -99,19 +103,30 @@ impl MacroDb {
     pub fn new() -> Self {
         MacroDb {
             scopes: vec![HashMap::new()],
+            registers: Registers::default(),
         }
     }
 
     /// Push a new local scope
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.registers.push_scope();
     }
 
     /// Pop the current local scope
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             self.scopes.pop();
+            self.registers.pop_scope();
         }
+    }
+
+    pub(super) fn registers(&self) -> &Registers {
+        &self.registers
+    }
+
+    pub(super) fn registers_mut(&mut self) -> &mut Registers {
+        &mut self.registers
     }
 
     /// Define a macro in the current scope
@@ -146,6 +161,13 @@ impl MacroDb {
     /// Remove a macro definition
     pub fn undefine(&mut self, name: &str) {
         if let Some(scope) = self.scopes.last_mut() {
+            scope.remove(name);
+        }
+    }
+
+    /// Remove a macro definition from every scope.
+    pub(super) fn undefine_everywhere(&mut self, name: &str) {
+        for scope in &mut self.scopes {
             scope.remove(name);
         }
     }
@@ -226,6 +248,11 @@ pub struct ExpansionContext {
     pub current_token_count: usize,
     /// Collected structured warnings during expansion.
     pub structured_warnings: Vec<EngineWarning>,
+    /// Whether tokens are only expanded (`\edef` bodies, `\csname` names), so
+    /// register and counter changes stay in the output for a later pass.
+    pub(super) expand_only: bool,
+    /// Closing `\fi`s, put back after a selected branch, that are still ahead.
+    pub(super) open_branches: usize,
 }
 
 impl ExpansionContext {
@@ -237,6 +264,7 @@ impl ExpansionContext {
     /// Reset the context for a new expansion run.
     pub fn reset(&mut self) {
         self.current_token_count = 0;
+        self.open_branches = 0;
         // Note: warnings are NOT reset here - they accumulate across runs.
         // Use `take_warnings()` to collect and clear them.
     }
@@ -369,7 +397,7 @@ impl Engine {
         }
 
         let mut result = Vec::new();
-        let mut iter = tokens.into_inner().into_iter().peekable();
+        let mut iter = TokenStream::new(tokens.into_inner());
 
         while let Some(token) = iter.next() {
             // Check token limit to prevent exponential expansion
@@ -423,23 +451,11 @@ impl Engine {
                     result.push(token.clone());
                 }
                 TexToken::ControlSeq(name) if name == "global" => {
-                    // Handle \global prefix
-                    if let Some(TexToken::ControlSeq(next_name)) = iter.peek() {
-                        if primitives::is_definition_command(next_name) {
-                            if let Some(TexToken::ControlSeq(cmd_name)) = iter.next() {
-                                let rest =
-                                    self.handle_definition(&cmd_name, &mut iter, true, depth);
-                                result.extend(rest.into_inner());
-                            }
-                        } else {
-                            result.push(token.clone());
-                        }
-                    } else {
-                        result.push(token.clone());
-                    }
+                    self.handle_global(&mut iter, depth, &mut result);
                 }
                 TexToken::ControlSeq(name) if primitives::is_definition_command(name) => {
-                    let rest = self.handle_definition(name, &mut iter, false, depth);
+                    let global = matches!(name.as_str(), "gdef" | "xdef");
+                    let rest = self.handle_definition(name, &mut iter, global, depth);
                     result.extend(rest.into_inner());
                 }
                 TexToken::ControlSeq(name) if name == "begin" => {
@@ -474,10 +490,7 @@ impl Engine {
                             // Reconstruct stream: t1 + expanded_t2 + Rest
                             let mut new_tokens = vec![t1];
                             new_tokens.extend(expanded_t2.into_inner());
-                            new_tokens.extend(iter); // Consumes the rest
-
-                            // Continue expansion
-                            return self.expand(TokenList::from_vec(new_tokens), depth);
+                            iter.push_front(new_tokens);
                         } else {
                             result.push(t1);
                         }
@@ -486,9 +499,7 @@ impl Engine {
                 TexToken::ControlSeq(name) if name == "csname" => {
                     if let Some(expanded_cs) = self.process_csname(&mut iter, depth) {
                         // Reconstruct stream: [expanded_cs] + Rest
-                        let mut new_tokens = vec![expanded_cs];
-                        new_tokens.extend(iter);
-                        return self.expand(TokenList::from_vec(new_tokens), depth);
+                        iter.push_front(vec![expanded_cs]);
                     } else {
                         result.push(token.clone());
                     }
@@ -514,11 +525,7 @@ impl Engine {
                 }
                 // Handle unsupported primitives that would corrupt output
                 TexToken::ControlSeq(name) if Self::is_unsupported_primitive(name) => {
-                    self.push_warning(EngineWarning::UnsupportedPrimitive { name: name.clone() });
-                    // Output as a comment to preserve visibility
-                    result.push(TexToken::Comment(format!(" Unsupported: \\{} ", name)));
-                    // Try to consume any arguments to prevent cascading issues
-                    self.skip_primitive_args(name, &mut iter);
+                    self.handle_unsupported_primitive(name, &mut iter, depth, &mut result);
                 }
                 TexToken::ControlSeq(name) => {
                     // If at_is_letter is true, try to merge @ and subsequent letters
@@ -560,11 +567,15 @@ impl Engine {
                                 // Continue processing remaining tokens
                             }
                         }
+                    } else if let Some(output) =
+                        self.try_count_command(&merged_name, &mut iter, false, depth)
+                    {
+                        result.extend(output);
                     } else if let Some(special_result) =
                         self.handle_special_macro(&merged_name, &mut iter)
                     {
-                        let fully_expanded = self.expand(special_result, depth + 1);
-                        result.extend(fully_expanded.into_inner());
+                        // A selected conditional branch is read as part of the input
+                        iter.push_front(special_result.into_inner());
                     } else {
                         result.push(TexToken::ControlSeq(merged_name));
                     }
@@ -578,15 +589,127 @@ impl Engine {
         TokenList::from_vec(result)
     }
 
+    /// Handle the `\global` prefix. Kept out of [`Self::expand`] so that its
+    /// recursion uses less stack.
+    #[inline(never)]
+    fn handle_global(&mut self, iter: &mut TokenStream, depth: usize, result: &mut Vec<TexToken>) {
+        match self.peek_command(iter) {
+            Some(next_name) if primitives::is_definition_command(&next_name) => {
+                iter.next();
+                let rest = self.handle_definition(&next_name, iter, true, depth);
+                result.extend(rest.into_inner());
+            }
+            Some(next_name) if self.is_register_assignment(&next_name) => {
+                let command = iter.next();
+                if let Some(output) = self.try_count_command(&next_name, iter, true, depth) {
+                    result.extend(output);
+                } else {
+                    iter.push_front(command.into_iter().collect());
+                    result.push(TexToken::ControlSeq("global".to_string()));
+                }
+            }
+            _ => result.push(TexToken::ControlSeq("global".to_string())),
+        }
+    }
+
+    /// Handle an unsupported primitive, except `\the` and `\advance` applied
+    /// to a known value. Kept out of [`Self::expand`] so that its recursion
+    /// uses less stack.
+    #[inline(never)]
+    fn handle_unsupported_primitive(
+        &mut self,
+        name: &str,
+        iter: &mut TokenStream,
+        depth: usize,
+        result: &mut Vec<TexToken>,
+    ) {
+        if matches!(name, "the" | "advance") && !self.state.db.is_defined(name) {
+            if let Some(output) = self.try_count_command(name, iter, false, depth) {
+                result.extend(output);
+                return;
+            }
+        }
+        self.push_warning(EngineWarning::UnsupportedPrimitive {
+            name: name.to_string(),
+        });
+        // Output as a comment to preserve visibility
+        result.push(TexToken::Comment(format!(" Unsupported: \\{} ", name)));
+        if matches!(name, "multiply" | "divide") {
+            // The register it names stays text, like the rest of the command
+            if let Some(next_name) = self.peek_command(iter) {
+                if self.state.db.registers().is_register(&next_name) {
+                    result.extend(iter.next());
+                }
+            }
+        }
+        // Try to consume any arguments to prevent cascading issues
+        self.skip_primitive_args(name, iter);
+    }
+
+    /// Run a register or counter command, splicing its pushed-back tokens into
+    /// `iter`. Returns `None`, with `iter` as it was, if the command does not apply.
+    #[inline(never)]
+    fn try_count_command(
+        &mut self,
+        name: &str,
+        iter: &mut TokenStream,
+        global: bool,
+        depth: usize,
+    ) -> Option<Vec<TexToken>> {
+        match self.handle_count_command(name, iter, global, depth) {
+            Ok((output, pending)) => {
+                iter.push_front(pending);
+                Some(output)
+            }
+            Err(taken) => {
+                iter.push_front(taken);
+                None
+            }
+        }
+    }
+
+    /// Name of the next command once the macros in front of it are expanded,
+    /// as TeX finds the command that a prefix or a primitive applies to. With
+    /// `@` a letter, a following `@` and the letters after it join the name.
+    #[inline(never)]
+    fn peek_command(&mut self, iter: &mut TokenStream) -> Option<String> {
+        for _ in 0..self.config.max_depth {
+            let Some(TexToken::ControlSeq(name)) = iter.peek().cloned() else {
+                return None;
+            };
+            iter.next();
+            let name = if self.state.at_is_letter {
+                self.merge_at_letters(name, iter)
+            } else {
+                name
+            };
+            let Some(macro_def) = self.state.db.get(&name).cloned() else {
+                iter.push_front(vec![TexToken::ControlSeq(name.clone())]);
+                return Some(name);
+            };
+            match self.parse_arguments(iter, &macro_def) {
+                Ok(args) => {
+                    iter.push_front(self.substitute_args(&macro_def.body, &args).into_inner())
+                }
+                Err((_, consumed)) => {
+                    iter.push_front(consumed);
+                    iter.push_front(vec![TexToken::ControlSeq(name.clone())]);
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
     /// Try to expand a single token once. Consumes args from iter if needed.
-    fn expand_token_once<I>(
+    pub(super) fn expand_token_once<I>(
         &mut self,
         token: TexToken,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         depth: usize,
     ) -> Option<TokenList>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         match token {
             TexToken::ControlSeq(ref name) if name == "expandafter" => {
@@ -630,6 +753,15 @@ impl Engine {
                             Some(TokenList::from_vec(result))
                         }
                     }
+                } else if is_expandable_count_command(name) {
+                    let tokens = match self.handle_count_command(name, iter, false, depth) {
+                        Ok((mut output, pending)) => {
+                            output.extend(pending);
+                            output
+                        }
+                        Err(taken) => std::iter::once(token.clone()).chain(taken).collect(),
+                    };
+                    Some(TokenList::from_vec(tokens))
                 } else {
                     self.handle_special_macro(name, iter)
                 }
@@ -640,9 +772,9 @@ impl Engine {
 
     /// Merge @ and subsequent letters into a control sequence name when at_is_letter is true.
     /// This reconstructs `\foo@bar` from tokens `\foo`, `@`, `b`, `a`, `r`.
-    fn merge_at_letters<I>(&self, mut name: String, iter: &mut std::iter::Peekable<I>) -> String
+    fn merge_at_letters<I>(&self, mut name: String, iter: &mut I) -> String
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         // Keep consuming @ and alphabetic characters
         loop {
@@ -693,6 +825,15 @@ impl Engine {
         TokenList::from_vec(result)
     }
 
+    /// Expand `tokens` as `\edef` and `\csname` do: register and counter
+    /// changes are kept as tokens instead of being made now.
+    pub(super) fn expand_only(&mut self, tokens: TokenList, depth: usize) -> TokenList {
+        let outer = std::mem::replace(&mut self.context.expand_only, true);
+        let expanded = self.expand(tokens, depth);
+        self.context.expand_only = outer;
+        expanded
+    }
+
     /// Process \csname ... \endcsname and return the resulting control sequence token
     fn process_csname<I>(&mut self, iter: &mut I, depth: usize) -> Option<TexToken>
     where
@@ -713,7 +854,7 @@ impl Engine {
 
         if found_end {
             // Expand the content
-            let expanded_cs = self.expand(TokenList::from_vec(cs_tokens), depth + 1);
+            let expanded_cs = self.expand_only(TokenList::from_vec(cs_tokens), depth + 1);
             let mut cs_name = String::new();
             for t in expanded_cs.into_inner() {
                 match t {
@@ -733,12 +874,12 @@ impl Engine {
     fn handle_definition<I>(
         &mut self,
         name: &str,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         is_global: bool,
         depth: usize,
     ) -> TokenList
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         let remaining: Vec<TexToken> = iter.collect();
 
@@ -798,7 +939,7 @@ impl Engine {
                         signature,
                         body,
                     } => {
-                        let expanded_body = self.expand(body, depth + 1);
+                        let expanded_body = self.expand_only(body, depth + 1);
                         let def = MacroDef::from_signature(signature, expanded_body);
                         if is_global {
                             self.state.db.define_global(name, def);
@@ -952,11 +1093,11 @@ impl Engine {
     }
 
     /// Read an environment name from {envname}
-    fn read_env_name<I>(&self, iter: &mut std::iter::Peekable<I>) -> Option<String>
+    fn read_env_name<I>(&self, iter: &mut I) -> Option<String>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
-        utils::skip_spaces(iter);
+        iter.skip_spaces();
 
         if iter.peek() != Some(&TexToken::BeginGroup) {
             return None;
@@ -998,22 +1139,23 @@ impl Engine {
 
     /// Handle `\begin{envname}` - expands environment start if defined as a macro.
     ///
-    /// Returns tokens to add to result, and whether a scope was pushed.
+    /// Every environment is a group, so a scope is pushed before its begin code runs.
+    /// Returns tokens to add to result, and whether the environment was expanded.
     fn handle_begin_environment<I>(
         &mut self,
         env_name: &str,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         depth: usize,
     ) -> (Vec<TexToken>, bool)
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
+        self.state.db.push_scope();
         if let Some(macro_def) = self.state.db.get(env_name).cloned() {
             match self.parse_arguments(iter, &macro_def) {
                 Ok(args) => {
                     let expanded_body = self.substitute_args(&macro_def.body, &args);
                     let fully_expanded = self.expand(expanded_body, depth + 1);
-                    self.state.db.push_scope();
                     let mut tokens = vec![TexToken::BeginGroup];
                     tokens.extend(fully_expanded.into_inner());
                     (tokens, true)
@@ -1038,11 +1180,11 @@ impl Engine {
     fn handle_end_environment<I>(
         &mut self,
         env_name: &str,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         depth: usize,
     ) -> Vec<TexToken>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         let _ = iter; // iter not used currently but kept for future extensibility
         let end_macro_name = format!("end{}", env_name);
@@ -1054,6 +1196,7 @@ impl Engine {
             self.state.db.pop_scope();
             tokens
         } else {
+            self.state.db.pop_scope();
             self.emit_end_env_tokens(env_name)
         }
     }
@@ -1089,13 +1232,9 @@ impl Engine {
     // ========================================================================
 
     /// Handle special macros that require hardcoded logic (conditionals, etc.)
-    fn handle_special_macro<I>(
-        &self,
-        name: &str,
-        iter: &mut std::iter::Peekable<I>,
-    ) -> Option<TokenList>
+    fn handle_special_macro<I>(&mut self, name: &str, iter: &mut I) -> Option<TokenList>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         match name {
             "xspace" => {
@@ -1113,92 +1252,115 @@ impl Engine {
             "ifmmode" => Some(self.handle_if_conditional(self.config.math_mode, iter)),
             "ifx" => self.handle_ifx(iter),
             "ifstrequal" => self.handle_ifstrequal(iter),
-            "else" | "fi" => Some(TokenList::new()),
+            "fi" => {
+                self.context.open_branches = self.context.open_branches.saturating_sub(1);
+                Some(TokenList::new())
+            }
+            "else" | "or" => Some(TokenList::new()),
             _ => None,
         }
     }
 
     /// Handle \iftrue or \iffalse (or any boolean conditional)
-    fn handle_if_conditional<I>(&self, condition: bool, iter: &mut I) -> TokenList
+    fn handle_if_conditional<I>(&mut self, condition: bool, iter: &mut I) -> TokenList
     where
         I: Iterator<Item = TexToken>,
     {
-        let mut true_branch = Vec::new();
-        let mut false_branch = Vec::new();
-        let mut depth = 1;
-        let mut in_else = false;
+        let (branches, else_branch) = self.split_conditional(iter, false, 0);
+        let branch = if condition {
+            branches.into_iter().next()
+        } else {
+            else_branch
+        };
+        TokenList::from_vec(self.close_branch(branch))
+    }
+
+    /// Read a conditional's branches up to its matching `\fi`.
+    ///
+    /// Returns the branches before `\else` (separated at `\or` when `split_or`,
+    /// for `\ifcase`) and the `\else` branch. Nested conditionals stay whole,
+    /// including the `nested` ones already open, whose `\fi`s come first.
+    pub(super) fn split_conditional<I>(
+        &self,
+        iter: &mut I,
+        split_or: bool,
+        nested: usize,
+    ) -> (Vec<Vec<TexToken>>, Option<Vec<TexToken>>)
+    where
+        I: Iterator<Item = TexToken>,
+    {
+        let mut branches = vec![Vec::new()];
+        let mut else_branch: Option<Vec<TexToken>> = None;
+        let mut depth = 1 + nested;
 
         for token in iter.by_ref() {
-            match &token {
-                TexToken::ControlSeq(cmd) => match cmd.as_str() {
-                    "iftrue" | "iffalse" | "ifmmode" | "ifstrequal" | "ifx" | "if" | "ifnum"
-                    | "ifdim" | "ifcat" | "ifvoid" | "ifhbox" | "ifvbox" | "ifinner" | "ifcase" => {
-                        depth += 1;
-                        if in_else {
-                            false_branch.push(token);
-                        } else {
-                            true_branch.push(token);
-                        }
-                    }
+            if let TexToken::ControlSeq(cmd) = &token {
+                match cmd.as_str() {
+                    name if self.is_conditional(name) => depth += 1,
                     "else" if depth == 1 => {
-                        in_else = true;
+                        else_branch.get_or_insert_with(Vec::new);
+                        continue;
                     }
-                    "else" => {
-                        if in_else {
-                            false_branch.push(token);
-                        } else {
-                            true_branch.push(token);
-                        }
+                    "or" if depth == 1 && split_or && else_branch.is_none() => {
+                        branches.push(Vec::new());
+                        continue;
                     }
                     "fi" => {
                         depth -= 1;
                         if depth == 0 {
                             break;
                         }
-                        if in_else {
-                            false_branch.push(token);
-                        } else {
-                            true_branch.push(token);
-                        }
                     }
-                    _ => {
-                        if in_else {
-                            false_branch.push(token);
-                        } else {
-                            true_branch.push(token);
-                        }
-                    }
-                },
-                _ => {
-                    if in_else {
-                        false_branch.push(token);
-                    } else {
-                        true_branch.push(token);
-                    }
+                    _ => {}
                 }
+            }
+            match else_branch.as_mut() {
+                Some(branch) => branch.push(token),
+                None => branches
+                    .last_mut()
+                    .expect("branches is never empty")
+                    .push(token),
             }
         }
 
-        if condition {
-            TokenList::from_vec(true_branch)
-        } else {
-            TokenList::from_vec(false_branch)
+        (branches, else_branch)
+    }
+
+    /// The selected branch of a conditional followed by its closing `\fi`, so
+    /// that an `\expandafter` ending the branch acts on the `\fi`.
+    pub(super) fn close_branch(&mut self, branch: Option<Vec<TexToken>>) -> Vec<TexToken> {
+        self.context.open_branches += 1;
+        let mut tokens = branch.unwrap_or_default();
+        tokens.push(TexToken::ControlSeq("fi".to_string()));
+        tokens
+    }
+
+    /// Whether `name` opens a conditional that needs a matching `\fi`: a
+    /// conditional primitive, or a `\newif` switch (or a `\let` copy of one),
+    /// which is stored as an argumentless macro whose whole body is a primitive.
+    fn is_conditional(&self, name: &str) -> bool {
+        match self.state.db.get(name) {
+            Some(def) => {
+                def.signature == MacroSignature::Simple(0)
+                    && matches!(def.body.as_slice(), [TexToken::ControlSeq(p)] if is_conditional_primitive(p))
+            }
+            None => is_conditional_primitive(name),
         }
     }
 
     /// Handle \ifstrequal{str1}{str2}{true}{false}
-    fn handle_ifstrequal<I>(&self, iter: &mut std::iter::Peekable<I>) -> Option<TokenList>
+    fn handle_ifstrequal<I>(&self, iter: &mut I) -> Option<TokenList>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
-        utils::skip_spaces(iter);
-        let str1 = utils::read_argument(iter);
-        utils::skip_spaces(iter);
-        let str2 = utils::read_argument(iter);
-        utils::skip_spaces(iter);
-        let true_branch = utils::read_argument(iter);
-        utils::skip_spaces(iter);
-        let false_branch = utils::read_argument(iter);
+        iter.skip_spaces();
+        let str1 = iter.read_argument();
+        iter.skip_spaces();
+        let str2 = iter.read_argument();
+        iter.skip_spaces();
+        let true_branch = iter.read_argument();
+        iter.skip_spaces();
+        let false_branch = iter.read_argument();
 
         let str1_text: String = str1.as_slice().iter().map(|t| format!("{}", t)).collect();
         let str2_text: String = str2.as_slice().iter().map(|t| format!("{}", t)).collect();
@@ -1214,16 +1376,16 @@ impl Engine {
     /// \ifx compares the *next two tokens* for equality.
     /// Two control sequences are equal if they have the same meaning (same macro definition).
     /// Two character tokens are equal if they have the same character and catcode.
-    fn handle_ifx<I>(&self, iter: &mut std::iter::Peekable<I>) -> Option<TokenList>
+    fn handle_ifx<I>(&mut self, iter: &mut I) -> Option<TokenList>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
-        utils::skip_spaces(iter);
+        iter.skip_spaces();
 
         // Read first token
         let tok1 = iter.next()?;
 
-        utils::skip_spaces(iter);
+        iter.skip_spaces();
 
         // Read second token
         let tok2 = iter.next()?;
@@ -1267,9 +1429,9 @@ impl Engine {
 
     /// Skip tokens until \ExplSyntaxOff is found
     /// Returns the skipped tokens for diagnostic purposes
-    fn skip_explsyntax_block<I>(&self, iter: &mut std::iter::Peekable<I>) -> Vec<TexToken>
+    fn skip_explsyntax_block<I>(&self, iter: &mut I) -> Vec<TexToken>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         let mut skipped = Vec::new();
         let mut depth = 1; // Track nested ExplSyntaxOn/Off
@@ -1317,9 +1479,9 @@ impl Engine {
     }
 
     /// Try to skip arguments for known unsupported primitives
-    fn skip_primitive_args<I>(&self, name: &str, iter: &mut std::iter::Peekable<I>)
+    fn skip_primitive_args<I>(&self, name: &str, iter: &mut I)
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         match name {
             // \catcode`\@=11 format - skip until newline or space-separated
@@ -1369,20 +1531,20 @@ impl Engine {
 
     /// Parse macro arguments from the token stream
     /// Returns Ok(args) on success, or Err((error, consumed_tokens)) on failure
-    fn parse_arguments<I>(
+    pub(super) fn parse_arguments<I>(
         &self,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         macro_def: &MacroDef,
     ) -> Result<Vec<TokenList>, (MacroError, Vec<TexToken>)>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         match &macro_def.signature {
             MacroSignature::Simple(num_args) => {
                 let mut args = Vec::new();
 
                 let start_idx = if macro_def.default_arg.is_some() {
-                    utils::skip_spaces(iter);
+                    iter.skip_spaces();
                     if iter.peek() == Some(&TexToken::Char('[')) {
                         iter.next();
                         args.push(utils::read_until_char(iter, ']'));
@@ -1395,8 +1557,8 @@ impl Engine {
                 };
 
                 for _ in start_idx..*num_args {
-                    utils::skip_spaces(iter);
-                    args.push(utils::read_argument(iter));
+                    iter.skip_spaces();
+                    args.push(iter.read_argument());
                 }
 
                 Ok(args)
@@ -1408,11 +1570,11 @@ impl Engine {
     /// Parse arguments according to a delimited pattern
     fn parse_arguments_pattern<I>(
         &self,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         parts: &[PatternPart],
     ) -> Result<Vec<TokenList>, (MacroError, Vec<TexToken>)>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         // Pre-allocate args (max 9 arguments in TeX)
         let mut args: Vec<TokenList> = vec![TokenList::new(); 9];
@@ -1492,12 +1654,9 @@ impl Engine {
     }
 
     /// Read a single argument and track consumed tokens
-    fn read_argument_tracked<I>(
-        &self,
-        iter: &mut std::iter::Peekable<I>,
-    ) -> (Vec<TexToken>, Vec<TexToken>)
+    fn read_argument_tracked<I>(&self, iter: &mut I) -> (Vec<TexToken>, Vec<TexToken>)
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         let mut consumed = Vec::new();
 
@@ -1566,12 +1725,12 @@ impl Engine {
     /// Read tokens until delimiter is found (respecting brace depth)
     fn read_delimited_argument<I>(
         &self,
-        iter: &mut std::iter::Peekable<I>,
+        iter: &mut I,
         delimiter: &[TexToken],
         consumed: &mut Vec<TexToken>,
     ) -> Result<Vec<TexToken>, MacroError>
     where
-        I: Iterator<Item = TexToken>,
+        I: PeekTokens,
     {
         let mut arg_content = Vec::new();
         let mut depth: i32 = 0;
@@ -1653,7 +1812,7 @@ impl Engine {
     }
 
     /// Substitute parameter tokens with actual arguments
-    fn substitute_args(&self, body: &TokenList, args: &[TokenList]) -> TokenList {
+    pub(super) fn substitute_args(&self, body: &TokenList, args: &[TokenList]) -> TokenList {
         let mut result = Vec::new();
 
         for token in body.as_slice() {
@@ -1684,6 +1843,80 @@ impl Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// TeX, e-TeX and pdfTeX conditional primitives (`\unless` only prefixes one).
+fn is_conditional_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "ifcat"
+            | "ifnum"
+            | "ifdim"
+            | "ifodd"
+            | "ifvmode"
+            | "ifhmode"
+            | "ifmmode"
+            | "ifinner"
+            | "ifvoid"
+            | "ifhbox"
+            | "ifvbox"
+            | "ifx"
+            | "ifeof"
+            | "iftrue"
+            | "iffalse"
+            | "ifcase"
+            | "ifdefined"
+            | "ifcsname"
+            | "iffontchar"
+            | "ifincsname"
+            | "ifabsnum"
+            | "ifabsdim"
+            | "ifpdfabsnum"
+            | "ifpdfabsdim"
+            | "ifpdfprimitive"
+            | "ifprimitive"
+    )
+}
+
+/// The input of the expansion loop: tokens put back in front of it, then the
+/// rest of the token list.
+struct TokenStream {
+    /// Tokens put back, the next one last.
+    pending: Vec<TexToken>,
+    rest: std::vec::IntoIter<TexToken>,
+}
+
+impl TokenStream {
+    fn new(tokens: Vec<TexToken>) -> Self {
+        TokenStream {
+            pending: Vec::new(),
+            rest: tokens.into_iter(),
+        }
+    }
+
+    /// Put `tokens` in front of the rest of the input.
+    fn push_front(&mut self, tokens: Vec<TexToken>) {
+        self.pending.extend(tokens.into_iter().rev());
+    }
+}
+
+impl Iterator for TokenStream {
+    type Item = TexToken;
+
+    fn next(&mut self) -> Option<TexToken> {
+        self.pending.pop().or_else(|| self.rest.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.pending.len() + self.rest.len();
+        (len, Some(len))
+    }
+}
+
+impl PeekTokens for TokenStream {
+    fn peek(&mut self) -> Option<&TexToken> {
+        self.pending.last().or_else(|| self.rest.as_slice().first())
     }
 }
 

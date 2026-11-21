@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **L2T macro expansion**: integer registers (`\newcount`, assignment with or without `=`, `\advance` with or without `by`, `\global`, `\the`, `\number`, `\numexpr` with division rounded to nearest and halves away from zero) and the `\ifnum` and `\ifcase` conditionals. Numbers are read as TeX reads them, with macros, conditionals, `\the` and `\number` expanded and an `\else`, `\or` or `\fi` of the conditional being tested ending the number. Every environment, including ones the converter does not define, is a local scope, so non-global changes made inside it are reversed when it ends.
+- **L2T counters**: `\newcounter`, `\setcounter`, `\addtocounter`, `\stepcounter`, `\value`, `\thename`, `\arabic`, `\roman`, `\Roman` and `\alph`.
+
 ## [0.3.8] - 2026-09-14
 
 ### Fixed

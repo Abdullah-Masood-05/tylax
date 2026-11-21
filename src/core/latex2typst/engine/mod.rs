@@ -24,6 +24,9 @@ pub mod primitives;
 pub mod token;
 pub mod utils;
 
+mod numbers;
+mod registers;
+
 pub use engine::{Engine, MacroDb, MacroDef};
 pub use lexer::{detokenize, tokenize, Lexer};
 pub use primitives::{parse_definitions, DefinitionKind};
